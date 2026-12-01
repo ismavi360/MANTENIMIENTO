@@ -193,6 +193,39 @@
     
     .manual-content { display: none; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
     .manual-content.active { display: block; }
+
+    /* Estilos para el desglose de días por rubro */
+    .desglose-grupo { margin-bottom: 14px; }
+    .desglose-grupo:last-child { margin-bottom: 0; }
+    .desglose-titulo {
+      font-size: 0.85rem;
+      font-weight: 600;
+      margin-bottom: 6px;
+      padding-left: 8px;
+      border-left: 3px solid var(--accent);
+      color: #e2e8f0;
+    }
+    .desglose-titulo.ext { border-left-color: #ef4444; color: #fca5a5; }
+    .desglose-titulo.sup { border-left-color: #f59e0b; color: #fcd34d; }
+    .desglose-titulo.noc { border-left-color: #a855f7; color: #d8b4fe; }
+    .desglose-lista {
+      background: #0f172a;
+      border-radius: 8px;
+      padding: 8px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .desglose-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.8rem;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border);
+    }
+    .desglose-item:last-child { padding-bottom: 0; border-bottom: none; }
+    .desglose-vacio { font-size: 0.78rem; color: var(--text-muted); font-style: italic; }
   </style>
 </head>
 <body>
@@ -312,6 +345,26 @@
             <!-- Filas dinámicas -->
           </tbody>
         </table>
+      </div>
+    </div>
+
+    <!-- DETALLE DE DÍAS POR TIPO DE RECARGO / HORA EXTRA -->
+    <div class="card">
+      <div class="card-title">Desglose de Días del Período</div>
+      
+      <div class="desglose-grupo">
+        <div class="desglose-titulo ext">Horas Extraordinarias (100%)</div>
+        <div class="desglose-lista" id="listaDetalleExt"></div>
+      </div>
+
+      <div class="desglose-grupo">
+        <div class="desglose-titulo sup">Horas Suplementarias (50%)</div>
+        <div class="desglose-lista" id="listaDetalleSup"></div>
+      </div>
+
+      <div class="desglose-grupo">
+        <div class="desglose-titulo noc">Recargo Nocturno (25%)</div>
+        <div class="desglose-lista" id="listaDetalleNoc"></div>
       </div>
     </div>
   </div>
@@ -605,76 +658,146 @@
       }
     }
 
-    function calcularHorasJornada(ingreso, salida, turnoId, esFeriado) {
-      // 1. Minimum shift duration requirement for overtime
+    // Convierte minutos a valores enteros o medios (0.0 o 0.5) únicamente si >= 30 min
+    function redondearHorasValido(minutos) {
+      if (minutos < 30) return 0;
+      return Math.floor(minutos / 30) * 0.5;
+    }
+
+    // Evalúa la jornada desglosada por cada día calendario transcurrido
+    function evaluarJornadaDetallada(ingreso, salida, turnoId, esFeriado) {
       const duracionMinimaTurno = (turnoId == 1) ? 7.0 : 8.5; // T1: 7h, T2: 8.5h, T3: 8.5h
+      const totalMinutes = Math.floor((salida - ingreso) / (1000 * 60));
 
-      let totalMinutes = Math.floor((salida - ingreso) / (1000 * 60));
       if (totalMinutes <= 0) {
-        return { horasSuplementarias: 0, horasExtraordinarias: 0, horasNocturnas: 0 };
+        return {
+          horasSuplementarias: 0,
+          horasExtraordinarias: 0,
+          horasNocturnas: 0,
+          porDia: []
+        };
       }
 
-      // Meal deduction for shifts overlapping lunch/dinner on holidays or weekends
-      let descuentoComida = 0;
-      if (esFeriado || (ingreso.getDay() === 0 || ingreso.getDay() === 6)) {
-        let inicioAlmuerzo = new Date(ingreso); inicioAlmuerzo.setHours(12, 0, 0, 0);
-        let finAlmuerzo = new Date(ingreso); finAlmuerzo.setHours(12, 30, 0, 0);
-        let inicioCena = new Date(ingreso); inicioCena.setHours(19, 0, 0, 0);
-        let finCena = new Date(ingreso); finCena.setHours(19, 30, 0, 0);
-
-        if (ingreso < finAlmuerzo && salida > inicioAlmuerzo) descuentoComida += 30;
-        if (ingreso < finCena && salida > inicioCena) descuentoComida += 30;
-      }
-
-      let totalHorasEfectivas = Math.max(0, totalMinutes - descuentoComida) / 60;
-
-      let extMinutes = 0;
-      let nocMinutes = 0;
-      let supMinutes = 0;
-
+      const diasMap = new Map();
       let cursor = new Date(ingreso.getTime());
 
-      // 2. Minute-by-minute evaluation
       while (cursor < salida) {
-        let day = cursor.getDay();
-        let isWeekendOrHoliday = (day === 0 || day === 6 || esFeriado);
+        const key = `${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, '0')}-${String(cursor.getDate()).padStart(2, '0')}`;
+        if (!diasMap.has(key)) {
+          diasMap.set(key, {
+            fecha: new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate(), 12, 0, 0),
+            totalMins: 0,
+            extMins: 0,
+            nocMins: 0,
+            supMins: 0,
+            descuentoComida: 0
+          });
+        }
+
+        const diaObj = diasMap.get(key);
+        diaObj.totalMins++;
+
+        const dayOfWeek = cursor.getDay();
+        const isWeekendOrHoliday = (dayOfWeek === 0 || dayOfWeek === 6 || esFeriado);
 
         if (isWeekendOrHoliday) {
-          // Weekend/Holiday -> Extraordinary Hours (100%)
-          extMinutes++;
+          diaObj.extMins++;
         } else {
-          // Regular workday -> Check night shift range (19:00 to 06:00)
-          let hour = cursor.getHours();
+          const hour = cursor.getHours();
           if (hour >= 19 || hour < 6) {
-            nocMinutes++;
+            diaObj.nocMins++;
           }
         }
+
         cursor.setMinutes(cursor.getMinutes() + 1);
       }
 
-      // Subtract meal deduction from extraordinary minutes if applied
-      if (extMinutes > 0 && descuentoComida > 0) {
-        extMinutes = Math.max(0, extMinutes - descuentoComida);
-      }
+      // Descuento de almuerzo (12:00-12:30) y cena (19:00-19:30) por cada día festivo/fin de semana que traslape
+      let descuentoComidaTotal = 0;
+      diasMap.forEach((diaObj) => {
+        const dayOfWeek = diaObj.fecha.getDay();
+        if (esFeriado || dayOfWeek === 0 || dayOfWeek === 6) {
+          const baseDate = diaObj.fecha;
+          const inicioAlmuerzo = new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate(), 12, 0, 0, 0);
+          const finAlmuerzo = new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate(), 12, 30, 0, 0);
+          const inicioCena = new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate(), 19, 0, 0, 0);
+          const finCena = new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate(), 19, 30, 0, 0);
 
-      // 3. Supplementary Hours Calculation (50%)
+          if (ingreso < finAlmuerzo && salida > inicioAlmuerzo) diaObj.descuentoComida += 30;
+          if (ingreso < finCena && salida > inicioCena) diaObj.descuentoComida += 30;
+
+          if (diaObj.extMins > 0 && diaObj.descuentoComida > 0) {
+            diaObj.extMins = Math.max(0, diaObj.extMins - diaObj.descuentoComida);
+          }
+          descuentoComidaTotal += diaObj.descuentoComida;
+        }
+      });
+
+      const totalMinutesEfectivos = Math.max(0, totalMinutes - descuentoComidaTotal);
+      const totalHorasEfectivas = totalMinutesEfectivos / 60;
+
+      // Asignación de minutos suplementarios por día si cumplió el mínimo del turno
       if (totalHorasEfectivas >= duracionMinimaTurno) {
-        let minutosBaseTurno = duracionMinimaTurno * 60;
-        let minutosExcesoTotales = Math.max(0, (totalMinutes - descuentoComida) - minutosBaseTurno);
+        const minutosBaseTurno = duracionMinimaTurno * 60;
+        let minutosExcesoTotales = Math.max(0, totalMinutesEfectivos - minutosBaseTurno);
 
-        // Only excess minutes not counted as extraordinary are supplementary
-        supMinutes = Math.max(0, minutosExcesoTotales - extMinutes);
+        let extTotalMins = 0;
+        diasMap.forEach(d => { extTotalMins += d.extMins; });
+
+        let supRestantes = Math.max(0, minutosExcesoTotales - extTotalMins);
+
+        // Repartir las suplementarias en los días ordinarios donde se laboró fuera del horario nominal
+        diasMap.forEach((diaObj) => {
+          if (supRestantes <= 0) return;
+          const dayOfWeek = diaObj.fecha.getDay();
+          const isWeekendOrHoliday = (dayOfWeek === 0 || dayOfWeek === 6 || esFeriado);
+          if (!isWeekendOrHoliday) {
+            const disponibleEnDia = Math.max(0, diaObj.totalMins - diaObj.extMins);
+            const asignado = Math.min(supRestantes, disponibleEnDia);
+            diaObj.supMins = asignado;
+            supRestantes -= asignado;
+          }
+        });
       }
 
-      // 4. Minimum Threshold Rule: Only count if > 30 mins (0.5h)
-      let horasSuplementarias = (supMinutes >= 30) ? (supMinutes / 60) : 0;
-      let horasExtraordinarias = (extMinutes >= 30) ? (extMinutes / 60) : 0;
-      let horasNocturnas = (nocMinutes >= 30) ? (nocMinutes / 60) : 0;
+      const porDia = [];
+      let sumSup = 0;
+      let sumExt = 0;
+      let sumNoc = 0;
+
+      diasMap.forEach((diaObj) => {
+        const hSup = redondearHorasValido(diaObj.supMins);
+        const hExt = redondearHorasValido(diaObj.extMins);
+        const hNoc = redondearHorasValido(diaObj.nocMins);
+
+        sumSup += hSup;
+        sumExt += hExt;
+        sumNoc += hNoc;
+
+        porDia.push({
+          fecha: diaObj.fecha,
+          turno: turnoId,
+          esFeriado: esFeriado,
+          horasSuplementarias: hSup,
+          horasExtraordinarias: hExt,
+          horasNocturnas: hNoc
+        });
+      });
 
       return {
-        horasSuplementarias,
-        horasExtraordinarias,
-        horasNocturnas
+        horasSuplementarias: sumSup,
+        horasExtraordinarias: sumExt,
+        horasNocturnas: sumNoc,
+        porDia
+      };
+    }
+
+    function calcularHorasJornada(ingreso, salida, turnoId, esFeriado) {
+      const res = evaluarJornadaDetallada(ingreso, salida, turnoId, esFeriado);
+      return {
+        horasSuplementarias: res.horasSuplementarias,
+        horasExtraordinarias: res.horasExtraordinarias,
+        horasNocturnas: res.horasNocturnas
       };
     }
 
@@ -703,19 +826,61 @@
       const tbody = document.getElementById('tablaRegistros');
       tbody.innerHTML = '';
 
-      const registrosDelMes = registros.filter(reg => {
-        const fechaIng = new Date(reg.ingreso);
-        return fechaIng >= inicio && fechaIng <= fin;
-      }).sort((a, b) => new Date(b.ingreso) - new Date(a.ingreso));
+      // Desglose por día calendario real para asignar cada día trabajado a su período exacto (21 al 20)
+      const diasEnPeriodo = [];
+      const registrosEnHistorial = [];
 
-      if (registrosDelMes.length === 0) {
+      registros.forEach(reg => {
+        const ingDate = new Date(reg.ingreso);
+        const salDate = reg.salida ? new Date(reg.salida) : null;
+
+        if (!salDate) {
+          // Jornada en curso: se muestra en el historial si su ingreso cae en el período
+          if (ingDate >= inicio && ingDate <= fin) {
+            registrosEnHistorial.push({
+              ...reg,
+              supMostrar: 0,
+              extMostrar: 0,
+              nocMostrar: 0
+            });
+          }
+          return;
+        }
+
+        const detalle = evaluarJornadaDetallada(ingDate, salDate, reg.turno, reg.esFeriado);
+        const diasDelRegistroEnPeriodo = detalle.porDia.filter(d => d.fecha >= inicio && d.fecha <= fin);
+
+        if (diasDelRegistroEnPeriodo.length > 0) {
+          let supRegPeriodo = 0;
+          let extRegPeriodo = 0;
+          let nocRegPeriodo = 0;
+
+          diasDelRegistroEnPeriodo.forEach(d => {
+            supRegPeriodo += d.horasSuplementarias;
+            extRegPeriodo += d.horasExtraordinarias;
+            nocRegPeriodo += d.horasNocturnas;
+            diasEnPeriodo.push(d);
+          });
+
+          sumSup += supRegPeriodo;
+          sumExt += extRegPeriodo;
+          sumNoc += nocRegPeriodo;
+
+          registrosEnHistorial.push({
+            ...reg,
+            supMostrar: supRegPeriodo,
+            extMostrar: extRegPeriodo,
+            nocMostrar: nocRegPeriodo
+          });
+        }
+      });
+
+      registrosEnHistorial.sort((a, b) => new Date(b.ingreso) - new Date(a.ingreso));
+
+      if (registrosEnHistorial.length === 0) {
         tbody.innerHTML = `<tr><td colspan="7" style="text-align: center; color: var(--text-muted);">No hay marcaciones.</td></tr>`;
       } else {
-        registrosDelMes.forEach(reg => {
-          sumSup += reg.horasSuplementarias || 0;
-          sumExt += reg.horasExtraordinarias || 0;
-          sumNoc += reg.horasNocturnas || 0;
-
+        registrosEnHistorial.forEach(reg => {
           const tr = document.createElement('tr');
           const ingDate = new Date(reg.ingreso);
           const salDate = reg.salida ? new Date(reg.salida) : null;
@@ -729,9 +894,9 @@
             <td><span class="badge badge-t${reg.turno}">T${reg.turno}</span>${feriadoBadge}</td>
             <td>${ingFormateado}</td>
             <td>${salFormateado}</td>
-            <td>${(reg.horasSuplementarias || 0).toFixed(1)}h</td>
-            <td>${(reg.horasExtraordinarias || 0).toFixed(1)}h</td>
-            <td>${(reg.horasNocturnas || 0).toFixed(1)}h</td>
+            <td>${reg.supMostrar.toFixed(1)}h</td>
+            <td>${reg.extMostrar.toFixed(1)}h</td>
+            <td>${reg.nocMostrar.toFixed(1)}h</td>
             <td><button class="btn-delete" data-id="${reg.id}">X</button></td>
           `;
           tbody.appendChild(tr);
@@ -748,6 +913,40 @@
       document.getElementById('totalSuplementarias').innerText = `${sumSup.toFixed(1)} h`;
       document.getElementById('totalExtraordinarias').innerText = `${sumExt.toFixed(1)} h`;
       document.getElementById('totalNocturnas').innerText = `${sumNoc.toFixed(1)} h`;
+
+      // Ordenar días del período del más reciente al más antiguo
+      diasEnPeriodo.sort((a, b) => b.fecha - a.fecha);
+
+      // Renderizar desglose de días por rubro en el orden solicitado: Ext (100%), Sup (50%), Noc (25%)
+      const diasSemana = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
+      const formatearItemDetalle = (diaObj, valorHoras) => {
+        const fechaObj = diaObj.fecha;
+        const diaNombre = diasSemana[fechaObj.getDay()];
+        const fechaCorta = `${diaNombre} ${fechaObj.getDate().toString().padStart(2, '0')}/${(fechaObj.getMonth() + 1).toString().padStart(2, '0')}`;
+        const feriadoBadge = diaObj.esFeriado ? `<span class="badge badge-feriado">F</span>` : '';
+        return `
+          <div class="desglose-item">
+            <span>${fechaCorta} <span class="badge badge-t${diaObj.turno}">T${diaObj.turno}</span>${feriadoBadge}</span>
+            <strong>${valorHoras.toFixed(1)} hrs</strong>
+          </div>
+        `;
+      };
+
+      const diasExt = diasEnPeriodo.filter(d => d.horasExtraordinarias > 0);
+      const diasSup = diasEnPeriodo.filter(d => d.horasSuplementarias > 0);
+      const diasNoc = diasEnPeriodo.filter(d => d.horasNocturnas > 0);
+
+      document.getElementById('listaDetalleExt').innerHTML = diasExt.length > 0
+        ? diasExt.map(d => formatearItemDetalle(d, d.horasExtraordinarias)).join('')
+        : `<span class="desglose-vacio">Sin días registrados en este período.</span>`;
+
+      document.getElementById('listaDetalleSup').innerHTML = diasSup.length > 0
+        ? diasSup.map(d => formatearItemDetalle(d, d.horasSuplementarias)).join('')
+        : `<span class="desglose-vacio">Sin días registrados en este período.</span>`;
+
+      document.getElementById('listaDetalleNoc').innerHTML = diasNoc.length > 0
+        ? diasNoc.map(d => formatearItemDetalle(d, d.horasNocturnas)).join('')
+        : `<span class="desglose-vacio">Sin días registrados en este período.</span>`;
     }
 
     async function eliminarRegistro(idDoc) {
